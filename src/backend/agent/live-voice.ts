@@ -103,6 +103,11 @@ const requestWords = (text: string) =>
     .trim();
 
 const logger = createOpenBotLogger("live-voice");
+const VOICE_TIMING = process.env.OPENBOT_VOICE_TIMING === "1";
+
+function logVoiceTiming(event: string): void {
+  if (VOICE_TIMING) logger.info("Voice timing", { event, at_ms: Date.now() });
+}
 
 class LiveVoiceFailed extends Schema.TaggedError<LiveVoiceFailed>()("LiveVoiceFailed", {
   cause: Schema.Defect(),
@@ -438,6 +443,7 @@ export class LiveVoice {
       session.client.respond(request.id, toolResult({ success: false, text: "The request is empty." }));
       return;
     }
+    logVoiceTiming("relay-request-received");
     const ask = Effect.suspend(() => {
       const pending = session.userLine;
       const settled = pending
@@ -473,6 +479,7 @@ export class LiveVoice {
     const said = heard.flatMap((line) => (line.role === "user" ? [line.text] : [])).join("\n");
     const userLines = session.userLines;
     const sent = this.#repeatsAfterSpeech(session, text, said) ? said : text;
+    logVoiceTiming("agent-submit-start");
     return this.#hooks.send(session.agentId, { shown: said || text, request: sent, heard }, session.owner?.sender).pipe(
       Effect.match({
         onFailure: (failure) => {
@@ -487,6 +494,7 @@ export class LiveVoice {
         },
         onSuccess: (deliveryId) => {
           if (!this.#sessions.has(session.id)) return;
+          logVoiceTiming("agent-submit-accepted");
           session.lastAsk = { words: [...new Set([requestWords(text), requestWords(sent)])], userLines, deliveryId };
           session.updates.set(deliveryId, { since, texts: new Set(), speech: new Set() });
           const ask = this.#wait(session, request, deliveryId);
@@ -532,6 +540,7 @@ export class LiveVoice {
     for (const ask of [...this.#asks]) {
       const reply = this.#hooks.reply(ask.session.agentId, ask.deliveryId);
       if (!reply) continue;
+      logVoiceTiming("agent-reply-ready");
       this.#asks.delete(ask);
       this.#dropUpdates(ask.session, ask.deliveryId);
       const repeat = reply.turnId !== undefined && ask.session.answeredTurns.has(reply.turnId);
