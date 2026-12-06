@@ -10,6 +10,8 @@ const LEVEL_INTERVAL_MS = 80;
 const LEVEL_FLOOR_DB = -60;
 const LEVEL_RANGE_DB = 50;
 const EVENTS_CHANNEL = "oai-events";
+const VOICE_TIMING = import.meta.env.VITE_OPENBOT_VOICE_TIMING === "1";
+const TIMING_AUDIO_LEVEL = 0.3;
 
 export type CodexLivePort = Pick<OpenBotDesktopApi["voice"], "startLive" | "stopLive" | "onLiveEvent">;
 
@@ -72,6 +74,13 @@ export function createCodexLiveConversation(deps: { agentId: string; serverId: s
   let silenceNextReply = false;
   let holding = false;
   let awaitingAgent = false;
+  let timingTurn = 0;
+  let lastMicrophoneAudio: number | undefined;
+  let waitingForReplyAudio = false;
+
+  function markTiming(event: string, startTime = performance.now()): void {
+    performance.mark(`openbot:voice-timing:${event}`, { detail: timingTurn, startTime });
+  }
 
   function setStep(next: LiveStep): void {
     step = next;
@@ -126,6 +135,7 @@ export function createCodexLiveConversation(deps: { agentId: string; serverId: s
     }
     if (typeof event !== "object" || event === null || !("type" in event)) return;
     if (event.type === "delegation.created") {
+      if (VOICE_TIMING && timingTurn > 0) markTiming("delegation-created");
       awaitingAgent = true;
       if (step !== "speaking" && !silenceNextReply) setStep("thinking");
       return;
@@ -134,11 +144,21 @@ export function createCodexLiveConversation(deps: { agentId: string; serverId: s
     const turn = event.turn;
     if (typeof turn !== "object" || turn === null || !("id" in turn) || !("role" in turn)) return;
     if (event.type === "turn.created" && turn.role === "user") {
+      if (VOICE_TIMING) {
+        timingTurn += 1;
+        waitingForReplyAudio = false;
+        markTiming("user-turn-created");
+      }
       silenceNextReply = false;
       holding = false;
       if (silencedTurn === null) reply.muted = false;
       setStep("listening");
     } else if (event.type === "turn.done" && turn.role === "user") {
+      if (VOICE_TIMING && timingTurn > 0) {
+        if (lastMicrophoneAudio !== undefined) markTiming("last-microphone-audio", lastMicrophoneAudio);
+        lastMicrophoneAudio = undefined;
+        markTiming("user-turn-done");
+      }
       if (step !== "speaking" && !silenceNextReply) setStep("thinking");
     } else if (event.type === "turn.created" && turn.role === "assistant") {
       currentReply = turn.id;
@@ -146,6 +166,10 @@ export function createCodexLiveConversation(deps: { agentId: string; serverId: s
         silenceNextReply = false;
         silencedTurn = turn.id;
         return;
+      }
+      if (VOICE_TIMING && timingTurn > 0) {
+        markTiming("assistant-turn-created");
+        waitingForReplyAudio = true;
       }
       setStep("speaking");
     } else if (event.type === "turn.done" && turn.role === "assistant") {
@@ -163,6 +187,18 @@ export function createCodexLiveConversation(deps: { agentId: string; serverId: s
     meterTimer = setInterval(() => {
       const analyser = step === "speaking" && !holding ? replyMeter : microphoneMeter;
       const level = analyser && !(step !== "speaking" && muted) ? loudness(analyser, samples) : 0;
+      if (VOICE_TIMING) {
+        if (step === "listening" && !muted && analyser === microphoneMeter && level >= TIMING_AUDIO_LEVEL) {
+          lastMicrophoneAudio = performance.now();
+        }
+        if (waitingForReplyAudio && replyMeter && !reply.muted && !reply.paused) {
+          const outputLevel = analyser === replyMeter ? level : loudness(replyMeter, samples);
+          if (outputLevel >= TIMING_AUDIO_LEVEL) {
+            markTiming("first-reply-audio");
+            waitingForReplyAudio = false;
+          }
+        }
+      }
       setState((draft) => {
         draft.levels = [...draft.levels.slice(1), level];
       });
@@ -253,6 +289,8 @@ export function createCodexLiveConversation(deps: { agentId: string; serverId: s
     microphone = undefined;
     microphoneMeter = undefined;
     replyMeter = undefined;
+    lastMicrophoneAudio = undefined;
+    waitingForReplyAudio = false;
     void context?.close().catch(() => undefined);
     context = undefined;
     reply.srcObject = null;
@@ -334,6 +372,7 @@ export function createCodexLiveConversation(deps: { agentId: string; serverId: s
     if (step === "speaking") silencedTurn = currentReply;
     else silenceNextReply = true;
     reply.muted = true;
+    waitingForReplyAudio = false;
     setStep("listening");
   }
 
